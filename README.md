@@ -147,7 +147,7 @@ samples = post.sample(100)                     # (ndof, 100); about one prior sa
 |---|---|
 | [**demo.ipynb**](examples/demo.ipynb)<br>*start here* | Gaussian fields; constant variance up to the boundary; the distributions and their representations; correlated fields; a PDE with a random coefficient; a first inverse problem; low-rank models; covariances given as operators; 1D, curved, DG and 3D settings |
 | [**stokes_inverse.ipynb**](examples/stokes_inverse.ipynb) | A 2D linear Bayesian inverse problem: buoyancy inferred from noisy surface velocities of a Stokes flow. Covers a Robin-tuned prior, an adjoint observation operator, exact posterior variance, calibration and predictive checks, and a comparison of designs |
-| [**hydraulic_tomography_3d.ipynb**](examples/hydraulic_tomography_3d.ipynb) | A nonlinear 3D inverse problem with heavy-tailed noise: aquifer conductivity from pumping tests. Covers a Gauss–Newton MAP point with re-weighting, the Laplace approximation, and pCN, gpCN and Gibbs MCMC. Runs in about 4 minutes |
+| [**hydraulic_tomography_3d.ipynb**](examples/hydraulic_tomography_3d.ipynb) | A nonlinear 3D inverse problem with heavy-tailed noise: aquifer conductivity from pumping tests. Covers a Gauss–Newton MAP point with re-weighting, the Laplace approximation, and pCN, gpCN and Gibbs MCMC. Runs in about 5 minutes |
 
 The notebooks are stored with their outputs. Interactive views use NGSolve's `Draw`. The static side-by-side panels
 use [ngsplot](https://github.com/CAarset/ngsplot), which draws the same pictures with matplotlib.
