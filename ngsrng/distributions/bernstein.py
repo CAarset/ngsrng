@@ -238,7 +238,9 @@ class BernsteinForm:
             mesh, fes = self.space.mesh, self.space.fes
             nodes = [None] * fes.ndof
             if self.conforming:
-                for nt in (ngs.VERTEX, ngs.EDGE, ngs.FACE, ngs.CELL):
+                # vertices, edges and faces below the mesh's dimension by node; an element's own (interior) dofs from
+                # the element: the node numbering does not give them on 1D meshes (an EDGE node there is an element)
+                for nt in (ngs.VERTEX, ngs.EDGE, ngs.FACE)[:mesh.dim]:
                     for i in range(mesh.nnodes(nt)):
                         nid = ngs.NodeId(nt, i)
                         dofs = fes.GetDofNrs(nid)
@@ -248,6 +250,11 @@ class BernsteinForm:
                         for d in dofs:
                             if d >= 0:
                                 nodes[d] = verts
+                for el in mesh.Elements(ngs.VOL):
+                    verts = tuple(sorted(v.nr for v in el.vertices))
+                    for d in fes.GetDofNrs(el):
+                        if d >= 0 and nodes[d] is None:
+                            nodes[d] = verts
                 nloc = len(self.lattice)
                 positive = self.weights > 0  # (nloc, vertices per element): the vertices of each local point
                 support = {}

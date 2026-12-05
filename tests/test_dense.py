@@ -17,6 +17,7 @@ import scipy.sparse as sp
 import scipy.stats as st
 import torch
 from conftest import cuda_usable
+from ngsolve.meshes import Make1DMesh
 from scipy.special import ndtr
 from stat_checks import assert_gaussian, assert_law, assert_normal, assert_same_law
 
@@ -150,11 +151,14 @@ def test_pinned_and_deterministic_points(space, rng):
     assert g.info["deterministic"] == fixed.size and not g.laws[0]["factor"][fixed].any()
 
 
-@pytest.mark.parametrize("order, dim, kind", [(3, 2, "H1"), (2, 3, "H1"), (2, 2, "L2")])
+@pytest.mark.parametrize("order, dim, kind", [(4, 1, "H1"), (3, 2, "H1"), (2, 3, "H1"), (2, 2, "L2")])
 def test_support_is_exact(order, dim, kind):
     """The topological dependence pattern of the Bernstein conversion contains every entry of the computed
     conversion that is not rounding, and outside it the conversion is rounding."""
-    mesh = ngs.Mesh((ngs.unit_square if dim == 2 else ngs.unit_cube).GenerateMesh(maxh=0.5))
+    if dim == 1:
+        mesh = Make1DMesh(6)
+    else:
+        mesh = ngs.Mesh((ngs.unit_square if dim == 2 else ngs.unit_cube).GenerateMesh(maxh=0.5))
     fes = (ngs.H1 if kind == "H1" else ngs.L2)(mesh, order=order)
     bern = BernsteinForm(SpaceInfo(fes))
     c, _ = bern.to_coefficients(np.eye(bern.npoints))
@@ -164,6 +168,34 @@ def test_support_is_exact(order, dim, kind):
     assert np.abs(c[~pattern]).max(initial=0.0) < 1e-11 * np.abs(c).max()
     if kind == "H1":
         assert pattern.sum(axis=1).min() == 1  # vertex coefficients: the vertex's point alone
+
+
+def test_one_dimensional_meshes():
+    """On a 1D mesh (an element's own DoFs come from the element, not from a node) a Bernstein field's dense sampler
+    draws the route's values for the same latent values, stays in the bounds everywhere, and its end values have the
+    exact marginal, as the route's."""
+    fes = ngs.H1(Make1DMesh(14), order=4)
+    r1 = ngsrng.default_rng(fes, seed=4, dtype="float64", correlation=ngsrng.matern_correlation(0.4, nu=2.5))
+    d = r1.distribution("uniform", -1, 20, representation="bernstein")
+    a = d.dense()
+    assert sorted(a.dofs) == list(range(fes.ndof)) and a.info["exact"]
+    w, route = route_draw(r1, d.field, 6)
+    z, dist = noise_for(a, w)
+    assert dist < 1e-11
+    np.testing.assert_allclose(a.from_noise(z), route[:, a.dofs], rtol=0, atol=max(1e-10, 10 * dist) *
+                               np.abs(route).max())
+    y = a.sample(4000)
+    full = np.zeros((len(y), fes.ndof))
+    full[:, a.dofs] = y
+    vals = basis_at(fes, np.linspace(0, 1, 401)[:, None]) @ full.T
+    assert -1.0 <= vals.min() and vals.max() <= 20.0
+    ref = d.sample(4000)
+    ends = [v.nr for v in fes.mesh.vertices if v.point[0] in (0.0, 1.0)]
+    assert len(ends) == 2
+    for v in ends:  # vertex v: DoF v, its value
+        col = list(a.dofs).index(v)
+        assert_law(full[:, v], st.uniform(-1, 21).cdf, what=f"dense, end vertex {v}")
+        assert_same_law(y[:, col], ref[:, v], what=f"dense against the route, end vertex {v}")
 
 
 def test_gaussian_fields_and_folding(space, rng):
