@@ -351,84 +351,192 @@ def _symbolic(u, m, leaf) -> Symbolic:
 
 def _nested_dissection(graph, leaf):
     """Nested dissection of a symmetric adjacency (no diagonal): the tree nodes' vertex sets in postorder (children
-    before their parent, every subtree contiguous) and each node's children."""
-    parts, children = [], []
+    before their parent, every subtree contiguous) and each node's children.
 
-    def add(vertices, kids):
-        parts.append(np.asarray(vertices, dtype=np.int64))
-        children.append(list(kids))
-        return len(parts) - 1
+    A subgraph of at most ``leaf`` vertices is a leaf; small components of one subgraph share leaves (DG spaces
+    without facet terms: one per element). A larger connected subgraph is split by a breadth-first level separator
+    (:func:`_separators`), or is one dense front if it has fewer than three levels. The subgraphs of one depth of the
+    tree are split together: their breadth-first searches run at once, as vectorised sweeps over the graph's edges
+    within subgraphs, so the Python-level work is per depth and per level, not per subgraph."""
+    n = graph.shape[0]
+    indptr, indices = graph.indptr.astype(np.int64), graph.indices.astype(np.int64)
+    rows = np.repeat(np.arange(n, dtype=np.int64), np.diff(indptr))
+    verts, parents = [], []  # the nodes' vertices and parent nodes, in creation order
 
-    def pack(small):  # small components share leaves (DG spaces without facet terms: one per element)
-        roots, group, size = [], [], 0
-        for c in small:
-            if group and size + len(c) > leaf:
-                roots.append(add(np.concatenate(group), []))
-                group, size = [], 0
-            group.append(c)
-            size += len(c)
-        if group:
-            roots.append(add(np.concatenate(group), []))
-        return roots
+    def add(vertices, parent):
+        verts.append(vertices)
+        parents.append(parent)
+        return len(verts) - 1
 
-    def dissect(vs):
-        if len(vs) <= leaf:
-            return [add(vs, [])]
-        sub = graph[vs][:, vs]
-        ncomp, lab = csgraph.connected_components(sub, directed=False)
-        if ncomp > 1:
-            order = np.argsort(lab, kind="stable")
-            comps = np.split(vs[order], np.cumsum(np.bincount(lab))[:-1])
-            roots = []
-            for c in comps:
-                if len(c) > leaf:
-                    roots += dissect(c)
-            return roots + pack([c for c in comps if len(c) <= leaf])
-        sep = _separator(sub)
-        if sep is None:  # no separating level (a small-diameter subgraph): one dense front
-            return [add(vs, [])]
-        kids = dissect(vs[~sep])
-        return [add(vs[sep], kids)]
-
-    roots = dissect(np.arange(graph.shape[0]))
-    del roots
-    return parts, children
-
-
-def _levels(sub, start):
-    d = csgraph.shortest_path(sub, directed=False, unweighted=True, indices=int(start))
-    return d.astype(np.int64)
-
-
-def _separator(sub):
-    """A vertex separator of a connected graph: the vertices of one breadth-first level (from a pseudo-peripheral
-    vertex) that have a neighbour on the next level, the level chosen as the smallest of the balanced ones (at least a
-    quarter of the rest on either side). None if the graph has fewer than three levels."""
-    n = sub.shape[0]
-    deg = np.diff(sub.indptr)
-    start = int(np.argmin(deg))
-    lev = _levels(sub, start)
-    for _ in range(2):
-        far = np.flatnonzero(lev == lev.max())
-        nxt = int(far[np.argmin(deg[far])])
-        if nxt == start:
+    label = np.zeros(n, dtype=np.int64)  # the subgraph of each unplaced vertex (-1: placed)
+    owner = np.array([-1], dtype=np.int64)  # each subgraph's parent node (-1: a root)
+    while True:
+        # the connected components of the subgraphs: small ones are packed into leaves, large ones split below
+        comp, ncomp = _components(rows, indices, label, n)
+        live = np.flatnonzero(comp >= 0)
+        size = np.bincount(comp[live], minlength=ncomp)
+        first = np.full(ncomp, n, dtype=np.int64)
+        np.minimum.at(first, comp[live], live)
+        cparent = owner[label[first]] if ncomp else np.zeros(0, np.int64)
+        small = np.flatnonzero(size <= leaf)
+        if small.size:
+            leaf_of = np.full(ncomp, -1, dtype=np.int64)
+            cp, sz = cparent.tolist(), size.tolist()
+            total, prev = 0, None
+            for c in small[np.lexsort((small, cparent[small]))].tolist():  # by parent, then component
+                if cp[c] != prev or total + sz[c] > leaf:
+                    total, prev = 0, cp[c]
+                    add(None, prev)  # its vertices are filled in below
+                leaf_of[c] = len(verts) - 1
+                total += sz[c]
+            v = live[leaf_of[comp[live]] >= 0]
+            node = leaf_of[comp[v]]
+            order = np.argsort(node, kind="stable")
+            v, node = v[order], node[order]
+            bounds = np.flatnonzero(np.diff(node)) + 1
+            for nd, vs in zip(node[np.r_[0, bounds]].tolist(), np.split(v, bounds)):
+                verts[nd] = vs
+        big = np.flatnonzero(size > leaf)
+        if not big.size:
             break
-        start = nxt
-        lev = _levels(sub, start)
-    nl = int(lev.max()) + 1
-    if nl < 3:
-        return None
-    cnt = np.bincount(lev, minlength=nl)
-    below = np.cumsum(cnt) - cnt
-    above = n - below - cnt
-    inner = np.arange(1, nl - 1)
-    ok = inner[np.minimum(below[inner], above[inner]) >= 0.25 * (n - cnt[inner])]
-    if ok.size:
-        k = int(ok[np.argmin(cnt[ok])])
-    else:
-        k = int(np.clip(np.searchsorted(np.cumsum(cnt), n / 2), 1, nl - 2))
-    up = (sub @ (lev == k + 1).astype(np.float64)) > 0
-    return (lev == k) & up
+        new = np.full(ncomp, -1, dtype=np.int64)
+        new[big] = np.arange(big.size)
+        label = np.full(n, -1, dtype=np.int64)
+        label[live] = new[comp[live]]
+        sep, k = _separators(rows, indices, label, big.size, n)
+        owner = np.full(big.size, -1, dtype=np.int64)
+        v = np.flatnonzero(label >= 0)
+        order = np.argsort(label[v], kind="stable")
+        v = v[order]
+        bounds = np.searchsorted(label[v], np.arange(big.size + 1))
+        for g in range(big.size):
+            vs = v[bounds[g]:bounds[g + 1]]
+            if k[g] < 0:  # no separating level (a small-diameter subgraph): one dense front
+                add(vs, int(cparent[big[g]]))
+                label[vs] = -1
+            else:
+                s = sep[vs]
+                owner[g] = add(vs[s], int(cparent[big[g]]))
+                label[vs[s]] = -1
+    return _postorder(verts, parents)
+
+
+def _components(rows, indices, label, n):
+    """Connected components of the subgraphs (edges within one label; label -1: not in any): a component per vertex
+    (-1 for unlabelled ones), numbered by smallest vertex, and their number."""
+    keep = (label[rows] >= 0) & (label[rows] == label[indices])
+    g = sp.csr_matrix((np.ones(int(keep.sum()), dtype=np.int8), (rows[keep], indices[keep])), shape=(n, n))
+    _, lab = csgraph.connected_components(g, directed=False)
+    live = np.flatnonzero(label >= 0)
+    uniq, first, inv = np.unique(lab[live], return_index=True, return_inverse=True)
+    rank = np.empty(uniq.size, dtype=np.int64)
+    rank[np.argsort(first)] = np.arange(uniq.size)
+    out = np.full(n, -1, dtype=np.int64)
+    out[live] = rank[inv]
+    return out, uniq.size
+
+
+def _separators(rows, indices, label, count, n):
+    """A vertex separator of each of ``count`` connected subgraphs (label 0..count-1), all at once: the vertices of
+    one breadth-first level (from a pseudo-peripheral vertex) that have a neighbour on the next level, the level the
+    smallest of the balanced ones (at least a quarter of the rest on either side). Returns the separator mask and each
+    subgraph's level (-1: fewer than three levels, no separator)."""
+    keep = (label[rows] >= 0) & (label[rows] == label[indices])
+    r, c = rows[keep], indices[keep]
+    ip = np.zeros(n + 1, dtype=np.int64)
+    np.cumsum(np.bincount(r, minlength=n), out=ip[1:])
+    deg = np.diff(ip)
+    v = np.flatnonzero(label >= 0)
+    v = v[np.argsort(label[v], kind="stable")]  # by subgraph, then vertex
+    seg = np.searchsorted(label[v], np.arange(count + 1))
+    nv = np.diff(seg)
+
+    def lowest_degree(cand):  # per subgraph, the candidate of least degree (then smallest vertex)
+        w = v[cand[v]]
+        w = w[np.lexsort((w, deg[w], label[w]))]
+        _, at = np.unique(label[w], return_index=True)
+        return w[at]
+
+    start = lowest_degree(np.ones(n, dtype=bool))
+    lev = _bfs(ip, c, start, n)
+    for _ in range(2):  # towards a pseudo-peripheral vertex
+        top = np.maximum.reduceat(lev[v], seg[:-1])
+        far = np.zeros(n, dtype=bool)
+        far[v] = lev[v] == top[label[v]]
+        nxt = lowest_degree(far)
+        if np.array_equal(nxt, start):
+            break
+        start = nxt  # where it is unchanged, the search from it gives the same levels again
+        lev = _bfs(ip, c, start, n)
+    nl = np.maximum.reduceat(lev[v], seg[:-1]) + 1
+    off = np.zeros(count + 1, dtype=np.int64)
+    np.cumsum(nl, out=off[1:])
+    cnt = np.bincount(off[label[v]] + lev[v], minlength=int(off[-1]))
+    sg = np.repeat(np.arange(count), nl)
+    idx = np.arange(cnt.size) - off[sg]
+    incl = np.cumsum(cnt)
+    incl -= np.r_[0, incl][off[:-1]][sg]  # vertices up to each level, within its subgraph
+    below = incl - cnt
+    above = nv[sg] - incl
+    inner = (idx >= 1) & (idx <= nl[sg] - 2)
+    ok = inner & (np.minimum(below, above) >= 0.25 * (nv[sg] - cnt))
+    big = np.iinfo(np.int64).max
+    val = np.where(ok, cnt, big)
+    least = np.minimum.reduceat(val, off[:-1])
+    k = np.full(count, -1, dtype=np.int64)
+    pick = np.flatnonzero(ok & (val == least[sg]))
+    g, at = np.unique(sg[pick], return_index=True)
+    k[g] = idx[pick[at]]  # the least populated balanced level (the first of equals)
+    rest = np.flatnonzero((least == big) & (nl >= 3))
+    if rest.size:  # no balanced level: the median level
+        half = np.flatnonzero(incl >= 0.5 * nv[sg])
+        g, at = np.unique(sg[half], return_index=True)
+        med = np.full(count, 0, dtype=np.int64)
+        med[g] = idx[half[at]]
+        k[rest] = np.clip(med[rest], 1, nl[rest] - 2)
+    kr = np.where(k[label[r]] >= 0, k[label[r]], -2)
+    sep = np.zeros(n, dtype=bool)
+    sep[r[(lev[r] == kr) & (lev[c] == kr + 1)]] = True
+    return sep, k
+
+
+def _bfs(ip, ind, start, n):
+    """Breadth-first levels from one start vertex per subgraph (the adjacency ``ip``, ``ind`` has edges within
+    subgraphs only): all subgraphs at once, one vectorised sweep per level. -1 where not reached."""
+    lev = np.full(n, -1, dtype=np.int64)
+    lev[start] = 0
+    front, d = np.asarray(start, dtype=np.int64), 0
+    while front.size:
+        d += 1
+        cnt = ip[front + 1] - ip[front]
+        tot = int(cnt.sum())
+        if not tot:
+            break
+        at = np.repeat(ip[front] - (np.cumsum(cnt) - cnt), cnt) + np.arange(tot)
+        nb = ind[at]
+        front = np.unique(nb[lev[nb] < 0])
+        lev[front] = d
+    return lev
+
+
+def _postorder(verts, parents):
+    """The nodes in postorder (children before their parent, every subtree contiguous; roots and siblings in creation
+    order): their vertex sets and children, renumbered."""
+    kids = [[] for _ in verts]
+    roots = []
+    for j, p in enumerate(parents):
+        (kids[p] if p >= 0 else roots).append(j)
+    order, stack = [], [(j, False) for j in reversed(roots)]
+    while stack:
+        j, done = stack.pop()
+        if done:
+            order.append(j)
+            continue
+        stack.append((j, True))
+        stack.extend((c, False) for c in reversed(kids[j]))
+    new = np.empty(len(verts), dtype=np.int64)
+    new[order] = np.arange(len(order))
+    return [verts[j] for j in order], [[int(new[c]) for c in kids[j]] for j in order]
 
 
 # ------------------------------------------------------------------ numeric factorisation and selected inversion
