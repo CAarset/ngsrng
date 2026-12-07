@@ -11,9 +11,10 @@ A = -Laplace + kappa^2 (natural boundary conditions), it measures per (space, si
   entries of the block matrix's factor, the n^(4/3) of 3D) and its flop estimate, and the peak resident (and device)
   memory;
 - the current exact method's time (all columns, n_free applications of Sigma): measured while it is cheap, else
-  extrapolated from 128 columns (marked "~");
-- the agreement: the largest relative difference to the exact method where it was run, and the L2 trace against
-  XNysTrace (60 probes) in units of its standard error.
+  extrapolated from 128 columns spread over the dofs, after the sampler's set-up (marked "~");
+- the agreement: the largest relative difference of the entries to the exact method's (all of them where it was
+  run, else those in the 128 columns), and the L2 trace against XNysTrace (60 probes) in units of its standard
+  error.
 
 Every case runs in its own process with a time limit; a case that fails or times out ends its series.
 Results: results/runs/<host>_<date>_selinv/ (results.jsonl, report.md).
@@ -33,6 +34,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 KAPPA2 = 25.0
 EXACT_LIMIT = 6000  # free dofs up to which the exact (all columns) method is run in full
+CHECK_COLUMNS = 128  # beyond: columns of Sigma computed, for the time (extrapolated) and an exact check
 # cells per direction
 PROFILES = {
     "quick": {"sizes": {"2D-P1": [32, 64], "3D-P1": [8, 12]}, "timeout": 900},
@@ -83,12 +85,24 @@ def run_case(case):
         ex = local_covariance(g, "exact")
         rec["exact_s"], rec["exact_estimated"] = time.perf_counter() - t, False
         rec["max_rel_diff"] = float(np.abs(lc.pattern - ex.pattern).max() / np.abs(ex.pattern).max())
-    else:  # 128 columns of Sigma, extrapolated
-        cols = np.zeros((nf, 128))
-        cols[np.arange(128), np.arange(128)] = 1.0
+    else:  # CHECK_COLUMNS columns of Sigma, spread over the dofs: the time extrapolated, the entries compared
+        j = np.sort(np.random.default_rng(0).choice(nf, CHECK_COLUMNS, replace=False))
+        cols = np.zeros((nf, CHECK_COLUMNS))
+        cols[j, np.arange(CHECK_COLUMNS)] = 1.0
+
+        def sigma(y):
+            return src.tsigma(torch.from_numpy(y).to(src.device)) if src.device is not None else src.sigma(y)
+
         t = time.perf_counter()
-        (src.tsigma(torch.from_numpy(cols).to(src.device)) if src.device is not None else src.sigma(cols))
-        rec["exact_s"], rec["exact_estimated"] = (time.perf_counter() - t) * nf / 128, True
+        sigma(cols[:, :1])  # the sampler's set-up (paid once by the exact method too), with one column
+        setup = time.perf_counter() - t
+        t = time.perf_counter()
+        sig = sigma(cols)
+        rec["exact_s"], rec["exact_estimated"] = setup + (time.perf_counter() - t) * nf / CHECK_COLUMNS, True
+        sig = sig.cpu().numpy() if isinstance(sig, torch.Tensor) else np.asarray(sig)
+        sub = lc.pattern.tocsc()[:, j].tocoo()  # the selected inversion's entries in these columns
+        ref = sig[sub.row, sub.col]
+        rec["max_rel_diff"] = float(np.abs(sub.data - ref).max() / np.abs(ref).max())
     value, _ = lc.trace()
     est = ngsrng.covariance_trace(g, "xnystrace", probes=60, seed=1)
     rec.update(trace=value, xnys=est.value, xnys_sigmas=abs(est.value - value) / est.stderr,
@@ -172,7 +186,8 @@ def report(run_dir):
     lines = [f"# Selected inversion scaling: {os.path.basename(os.path.abspath(run_dir))}\n",
              "selinv s: the numeric factorisation and selected inversion (after the symbolic analysis, which is "
              "cached per mesh and form); exact s: all columns (n_free applications of Sigma), '~' extrapolated from "
-             "128 columns. Factor entries: float64 values of the block matrix's factor.\n", head,
+             "128 columns; max rel. diff: of the entries, to all columns where they were computed, else to those 128 "
+             "columns. Factor entries: float64 values of the block matrix's factor.\n", head,
              "|" + "---|" * (head.count("|") - 1)]
     for r in sorted(recs, key=lambda r: (r["space"], r["power"], r["device"], r["n"])):
         if r["status"] != "ok":
