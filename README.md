@@ -214,7 +214,8 @@ generator reports its choices: `rng.info(...)` and `Gaussian(...).plan`.
     Memory grows like $n \log n$ in 2D and $n^{4/3}$ in 3D, times $p^2$ for the power $p$.
   - On a 6-thread laptop CPU, 2.6·10⁵ dofs in 2D take 7–31 s and 3.6·10⁴ P2 dofs in 3D take 4–19 s (power 1–2),
     where all columns take hours to days. `python bench/selinv_scaling.py` measures your machine.
-  - A fractional power gives the covariance of the rational approximation the sampler draws from.
+  - A fractional power gives the covariance of the rational approximation the sampler draws from. It needs one
+    factorisation per term of that approximation (25–31), so it takes 10–100× the time of an integer power.
   - `method="auto"` uses it when the white noise is exact and the factor has at most $2^{28}$ entries (2 GiB). The
     rule is the same on every machine. Larger problems fall back to estimates, and `"selinv"` can still be forced.
   - The posterior of a `LinearObservations` keeps its update in factorised form. Its trace is the prior's trace
