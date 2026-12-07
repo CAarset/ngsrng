@@ -89,8 +89,9 @@ def test_posterior_variance_is_prior_plus_exact_update():
         assert "update" in lc.method, name
         ref = _variance(fes, _dense(post), pts)
         np.testing.assert_allclose(lc.values(e), ref, rtol=1e-8, atol=1e-12 * ref.max(), err_msg=name)
-    # the prior's local covariance is computed once and shared (the posteriors' own caches are separate)
-    assert local_covariance(prior) is local_covariance(prior, "exact")
+    # the prior's local covariance is computed once and shared (the posteriors' own caches are separate); "auto"
+    # computes it by selected inversion
+    assert local_covariance(prior) is local_covariance(prior, "selinv")
     assert local_covariance(posts["fe"]) is not local_covariance(prior)
 
 
@@ -333,8 +334,10 @@ def test_pointwise_families_use_the_local_covariance():
 
 def test_explicit_exact_posterior_stays_exact_beyond_the_auto_limit(monkeypatch):
     import ngsrng.covariance as cv
+    import ngsrng.selinv as si
 
     monkeypatch.setattr(cv, "AUTO_RATIO", 1e-9)  # every space is "large" now
+    monkeypatch.setattr(si, "SELINV_LIMIT", 0)  # and beyond the selected inversion
     fes = ngs.H1(ngs.Mesh(ngs.unit_square.GenerateMesh(maxh=0.25)), order=1)
     _, prior = _setup(fes)
     post = prior.condition(points=_points(fes, 4), noise=0.01)
@@ -383,7 +386,7 @@ def test_variance_at_points_costs_the_points(monkeypatch):
     em = ngsrng.observation_operator(fes, points=many)[:, prior.space.free]
     r = variance_at_points(prior, em)
     np.testing.assert_allclose(r.values, _variance(fes, _dense(prior), many), rtol=1e-10)
-    assert "all columns" in r.method
+    assert "selected inversion" in r.method
     other = _points(fes, 5, seed=4)
     eo = ngsrng.observation_operator(fes, points=other)[:, prior.space.free]
     assert variance_at_points(prior, eo).applications == 0  # from the now cached local covariance

@@ -384,6 +384,14 @@ class LinearObservations:
         self.sv, self.vt = sv[keep], vt[keep]
         self.r = self.sv[:, None] * self.vt
 
+    def __getstate__(self):
+        """Without the NGSolve and torch copies of Q and L Q that the posteriors' maps share (``_shared_maps``: made
+        again on first use). The exact update of a posterior's covariance refers to its observations, so it pickles
+        with them."""
+        state = dict(self.__dict__)
+        state.pop("_shared_maps", None)
+        return state
+
     @property
     def q(self) -> np.ndarray:
         """Q (nrand x rank): the orthonormal noise-space basis of F^T = Q R (NumPy; from the device on first access
@@ -554,14 +562,18 @@ class LinearObservations:
         shared = self.__dict__.setdefault("_shared_maps", {"noise": {}, "fe": {}})
         if form == "noise":
             label = f"{self.m} linear observations ({kind}, noise-space update, rank {self.rank})"
-            return self.prior._derive(label, mean, eta_map=NoiseSpaceMap(self._q, a, shared["noise"]), seed=seed,
+            post = self.prior._derive(label, mean, eta_map=NoiseSpaceMap(self._q, a, shared["noise"]), seed=seed,
                                       exact=self._exact_record(scaling))
-        if form != "fe":
+        elif form == "fe":
+            update = FESpaceUpdate(self._get_lq(), smat, self.gf, self.prior.space.free, self.prior.space.ndof,
+                                   shared["fe"])
+            label = f"{self.m} linear observations ({kind}, FE-space update, rank {self.rank})"
+            post = self.prior._derive(label, mean, post_map=update, seed=seed, exact=self._exact_record(scaling))
+        else:
             raise ValueError(f"unknown form {form!r}")
-        update = FESpaceUpdate(self._get_lq(), smat, self.gf, self.prior.space.free, self.prior.space.ndof,
-                               shared["fe"])
-        label = f"{self.m} linear observations ({kind}, FE-space update, rank {self.rank})"
-        return self.prior._derive(label, mean, post_map=update, seed=seed, exact=self._exact_record(scaling))
+        if self.exact or form == "noise":  # its covariance is the prior's plus posterior_update(scaling): no sketch
+            post._exact_update = (self, sc)
+        return post
 
     def _scaled_svd(self, sc):
         """The SVD R S^1/2 = U diag(t) W^T (S = diag(sc)): I + R S R^T = U diag(1 + t^2) U^T (plus the identity off the
@@ -586,20 +598,46 @@ class LinearObservations:
         ``lq()`` (once): an SVD of a rank x m matrix per scaling, so many scalings (reweighting, experimental designs)
         are cheap.
         Pass it to :meth:`ngsrng.LocalCovariance.plus`, or use :meth:`local_covariance`."""
+        return self.lq(), self._update_matrix(noise_scaling)
+
+    def _update_matrix(self, noise_scaling=None) -> np.ndarray:
+        """D = (I + R S R^T)^-1 - I of :meth:`posterior_update` (rank x rank)."""
         u, t, _ = self._scaled_svd(self._scaling(noise_scaling))
-        return self.lq(), (u * (-(t**2) / (1.0 + t**2))) @ u.T  # (I + R S R^T)^-1 - I
+        return (u * (-(t**2) / (1.0 + t**2))) @ u.T
+
+    def _gram(self) -> np.ndarray:
+        """(L Q)^T M (L Q) (rank x rank, M the mass matrix on the free dofs), computed once: with it the L2 trace of the
+        update for any noise scaling is tr(D (L Q)^T M (L Q)), O(rank^2). After a GPU set-up it is computed there, M
+        applied to column blocks of L Q, which stays on the device."""
+        if getattr(self, "_gram_host", None) is None:
+            lq = self._get_lq()
+            mass = self.prior.space.mass_free
+            if isinstance(lq, torch.Tensor):
+                mt = sparse_to_torch(mass, lq.device, torch.float64)
+                lq = lq.to(torch.float64)
+                g = torch.empty((lq.shape[1], lq.shape[1]), dtype=torch.float64, device=lq.device)
+                for j in range(0, lq.shape[1], CHUNK):
+                    g[:, j:j + CHUNK] = lq.T @ (mt @ lq[:, j:j + CHUNK])
+                g = g.cpu().numpy()
+            else:
+                g = lq.T @ (mass @ lq)
+            self._gram_host = 0.5 * (g + g.T)
+        return self._gram_host
 
     def local_covariance(self, noise_scaling=None, prior_method="exact", **prior_options):
         """The posterior covariance on element-local dof pairs (:class:`ngsrng.LocalCovariance`): its ``variance()``
         (pointwise variance map), ``trace()`` (L2 trace) and ``std()``, for any noise scaling.
 
         The prior's part comes from :func:`ngsrng.local_covariance` (``prior_method``, ``prior_options``; computed once
-        and cached on the prior: "exact" costs n_free applications of the prior covariance, "lowrank" is the
-        randomised alternative), the update from :meth:`posterior_update`: no solves per scaling."""
+        and cached on the prior: "exact" costs n_free applications of the prior covariance; "selinv" is exact by a
+        sparse factorisation and selected inversion, at a factorisation's cost, for priors with a sparse precision;
+        "lowrank" is the randomised alternative), the update from :meth:`posterior_update`: no solves per scaling,
+        and the trace costs O(rank^2) per scaling."""
         from .covariance import local_covariance
 
         base = local_covariance(self.prior, prior_method, **prior_options)
-        return base.plus([self.posterior_update(noise_scaling)], method=f"{base.method} + factorised update")
+        return base.plus([self.posterior_update(noise_scaling)], method=f"{base.method} + factorised update",
+                         grams=[self._gram()])
 
     def _exact_record(self, scaling):
         return "observe", self.gf, self.wkind, self.wdata, None if scaling is None else np.asarray(scaling, float)

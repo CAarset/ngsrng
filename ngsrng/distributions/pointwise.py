@@ -21,7 +21,7 @@ from ..backend import (
     sparse_to_torch,
     torch_device_of,
 )
-from ..covariance import as_covariance, auto_exact, exact_applications, lowrank_applications
+from ..covariance import as_covariance, auto_exact, exact_applications, lowrank_applications, selinv_auto
 from ..inplace import InPlace
 from ..observations import observation_operator
 from ..quadrature import QuadratureRule
@@ -114,12 +114,14 @@ class GaussianAtPoints(Rebuildable):  # pickles; the NGSolve evaluation matrix i
 
     ``std``: how std_ref is obtained (all through :func:`ngsrng.covariance.local_covariance`, cached on the
     reference Gaussian):
-    - "auto": "exact" when that is cheap (finite-rank Gaussians; at most ``ngsrng.covariance.AUTO_RATIO`` times the
-      applications of "lowrank": about 15k points or free dofs), "lowrank" beyond;
+    - "auto": "exact" when that is cheap (finite-rank Gaussians; priors, and their posteriors, whose local covariance
+      "auto" computes by selected inversion; at most ``ngsrng.covariance.AUTO_RATIO`` times the applications of
+      "lowrank": about 15k points or free dofs), "lowrank" beyond;
     - "exact": sqrt(diag(E Sigma E^T)), exact (:func:`ngsrng.covariance.variance_at_points`). Free for finite-rank
       Gaussians; otherwise one application of L^T per point when there are fewer points than free dofs (a few user
-      points, the domain points of a trace), else one of L and L^T per free dof (the entries of Sigma in the pattern
-      of M); batched either way;
+      points, the domain points of a trace), else the entries of Sigma in the pattern of M: by selected inversion
+      where "auto" local covariances use it (:func:`ngsrng.local_covariance`), else one application of L and L^T per
+      free dof; batched;
     - "lowrank": the exact variance of a randomised rank-200 part plus a 64-sample Monte Carlo estimate of the rest
       (unbiased, with an error estimate; ~1400 applications, far more accurate than "mc" for smooth fields);
     - "mc": estimated from ``mc_samples`` samples (relative error of the standard deviation ~ 1/sqrt(2 mc_samples));
@@ -163,7 +165,8 @@ class GaussianAtPoints(Rebuildable):  # pickles; the NGSolve evaluation matrix i
         if isinstance(std, str) and std == "auto":
             src = as_covariance(self.reference)
             cheap = hasattr(self.reference, "rinv") or auto_exact(exact_applications(src, self.npoints),
-                                                                  lowrank_applications(src, **self.LOWRANK))
+                                                                  lowrank_applications(src, **self.LOWRANK)) \
+                or selinv_auto(src)
             std = "exact" if cheap else "lowrank"
         self.std_method = std if isinstance(std, str) or std is None else "given"
         self.std = self._std(std, mc_samples)

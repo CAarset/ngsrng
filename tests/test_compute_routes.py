@@ -212,7 +212,7 @@ def test_matheron_device_equals_host(gauss):
     assert rel(twin.apply(eta), md.apply(eta)) < 1e-12
 
 
-@pytest.mark.parametrize("method", ["exact", "lowrank", "mc"])
+@pytest.mark.parametrize("method", ["exact", "selinv", "lowrank", "mc"])
 def test_local_covariance_device_equals_host(gauss, method):
     e = QuadratureRule(gauss.space).evaluation
     lh = ngsrng.local_covariance(gauss, method, compute="host", samples=30, rank=20)

@@ -128,6 +128,10 @@ class Gaussian(DenseOf, InPlace, Rebuildable):
         (an own stream). Posteriors and other derived samplers inherit it; see :mod:`ngsrng.seeding`.
     """
 
+    # a posterior's exact covariance update (its LinearObservations and noise scaling) holds the observations' factors,
+    # so it is not pickled: an unpickled posterior sketches its update again (see ngsrng.covariance)
+    _transient = ("_exact_update",)
+
     def __init__(self, fes, precision, mean=None, method=None, device="cpu", dtype=None, tol=1e-8, seed=None):
         self.space = SpaceInfo(fes)
         self.spec = precision
@@ -782,6 +786,7 @@ class Gaussian(DenseOf, InPlace, Rebuildable):
         recorded for :func:`ngsrng.reference.exact_covariance`: ``("observe", G_free, whitening kind, whitening data,
         noise scaling)`` or ``("downdate", B_free, K)``."""
         new = copy.copy(self)
+        new._exact_update = None  # set by the caller that knows the new covariance (LinearObservations.posterior)
         new._conditioning = getattr(self, "_conditioning", []) + [exact if exact is not None else ("unknown", label)]
         new._maps = self._maps + ([eta_map] if eta_map is not None else [])
         new._post_maps = self._post_maps + ([post_map] if post_map is not None else [])

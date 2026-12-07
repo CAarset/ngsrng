@@ -52,8 +52,10 @@ accurate one for your space and hardware.
   - Low-rank and pathwise (Matheron) updates.
   - Re-weighting for robust noise models.
 - **Uncertainty without sampling.**
-  - Exact pointwise variance maps $k(x,x)$.
-  - Covariance traces (XNysTrace, Hutch++).
+  - Exact pointwise variance maps $k(x,x)$ and covariance traces of SPDE priors by selected inversion: one sparse
+    factorisation instead of one solve per DoF.
+  - Posterior traces: the prior's, plus an exact low-rank update.
+  - Estimated traces (XNysTrace, Hutch++) for everything else.
   - Sample covariances and Karhunen–Loève expansions.
 - **Bounded FE functions.** With `representation="bernstein"` the FE function stays inside the distribution's range
   at every point: a uniform field strictly between 0 and 1, a gamma field positive, a Wishart field positive
@@ -205,6 +207,16 @@ generator reports its choices: `rng.info(...)` and `Gaussian(...).plan`.
   functions, such as `np.tanh`, stay on the GPU; `torch=True` declares a function of your own written for torch).
 - **Covariances given only as operators** are sampled by truncated expansions, so their samples are slightly
   smoother than the true field.
+- **Exact variance maps by selected inversion.**
+  - Applies to Matérn priors of integer or fractional power, PDE precisions and assembled precisions:
+    `local_covariance(g, "selinv")`, and so `pointwise_variance` and `covariance_trace`.
+  - It computes the covariance on the mass matrix's pattern from one block factorisation with nested dissection.
+    Memory grows like $n \log n$ in 2D and $n^{4/3}$ in 3D, times $p^2$ for the power $p$.
+  - A fractional power gives the covariance of the rational approximation the sampler draws from.
+  - `method="auto"` uses it when the white noise is exact and the factor has at most $2^{28}$ entries (2 GiB). The
+    rule is the same on every machine. Larger problems fall back to estimates, and `"selinv"` can still be forced.
+  - The posterior of a `LinearObservations` keeps its update in factorised form. Its trace is the prior's trace
+    (cached) plus an exact rank-$r$ term, at no further solves for other noise levels.
 - **A `BilinearForm` is a precision, not a covariance.** ngsrng warns if you pass one as a covariance.
 - **Stationary Matérn fields** need a scalar space with one element type. Their correlations use Euclidean
   distance, also across holes.

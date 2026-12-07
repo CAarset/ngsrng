@@ -16,15 +16,20 @@ what is known about Sigma (:func:`local_covariance`):
   posteriors): exact, r products per entry;
 - a prior plus a low-rank update (posteriors, downdates, Matheron posteriors): the prior's local covariance (computed
   once, cached) plus the exact update (as in Bui-Thanh, Ghattas, Martin & Stadler 2013);
+- a prior whose covariance is a rational function of sparse matrices (integer and fractional Matern powers, assembled
+  precisions): "selinv", a sparse factorisation and selected inversion (:mod:`ngsrng.selinv`), exact at the cost of
+  a factorisation;
 - otherwise "exact" from the n_free columns Sigma e_j (batched), "lowrank" (the exact local covariance of a randomised
   low-rank part plus a Monte Carlo estimate of the residual only: the pointwise analogue of Hutch++ / Diag++), or
   "mc" (Monte Carlo).
 
 Traces (:func:`covariance_trace`) are available from the same data or by stochastic trace estimators that use only
 applications of the covariance: Hutchinson, Hutch++ (Meyer, Musco, Musco & Woodruff 2021) and XNysTrace (Epperly,
-Tropp & Webber 2024).
+Tropp & Webber 2024). The trace of a prior plus a low-rank update is the prior's trace (by any of these, computed once
+and cached on the prior) plus the exact trace of the update.
 """
 
+import warnings
 from dataclasses import dataclass, field
 
 import ngsolve as ngs
@@ -112,6 +117,7 @@ class CovarianceSource:
         self.lowrank, self.update, self.label = lowrank, update, label
         self.device, self.tl, self.tlt, self.tsigma = device, tl, tlt, tsigma
         self.mean = np.zeros(space.ndof) if mean is None else mean
+        self.owner = owner
         self.cache = _cache_of(owner)
         # NumPy BLAS threads during the computation: limited for the NGSolve engine, whose solves they would slow
         # down by busy-waiting between dense steps; None leaves them unchanged
@@ -120,6 +126,25 @@ class CovarianceSource:
     @property
     def has_factor(self) -> bool:
         return self.l is not None
+
+    def _sparse(self):
+        if "sparse structure" not in self.cache:
+            from .selinv import sparse_structure
+
+            self.cache["sparse structure"] = (sparse_structure(self.owner) if self.owner is not None
+                                              else (None, "a covariance given without its owner"))
+        return self.cache["sparse structure"]
+
+    @property
+    def sparse(self):
+        """Sigma as a rational function of sparse matrices (:class:`ngsrng.selinv.SparseCovariance`; a prior
+        Gaussian with a PDE or assembled precision), or None. Assembled on first access, cached on the owner."""
+        return self._sparse()[0]
+
+    @property
+    def sparse_reason(self) -> str:
+        """Why :attr:`sparse` is None ("" otherwise)."""
+        return self._sparse()[1]
 
     def samples(self, n, rng):
         """n zero-mean samples (nfree x n); needs a factor. On the device (torch) when the source has one; the white
@@ -185,6 +210,8 @@ def as_covariance(source, fes=None, convention=None, compute="auto") -> Covarian
         update = None
         if isinstance(source, MatheronPosterior):
             update = _MatheronUpdate(source, compute)
+        elif getattr(source, "_exact_update", None) is not None:  # a posterior of LinearObservations
+            update = _FactorisedUpdate(*source._exact_update, compute)
         elif getattr(source, "_prior", None) is not None and hasattr(source, "_maps"):
             update = _derived_update(source, compute)
         return CovarianceSource(s, ops.sigma, l=ops.factor, lt=ops.factor_t, nrand=source.nrand,
@@ -267,15 +294,73 @@ class _TorchFactored:
         return self._blocks(lambda b: self.factor(self.factor_t(b)), y)
 
 
+class Update:
+    """Sigma = Sigma_prior + U D U^T (free dofs): the prior's source, D (r x r), U (nfree x r) and its Gram matrix
+    U^T M U (r x r; computed from U unless given, or made by ``gram`` on demand: e.g. on a device, without U on the
+    host). ``applications``: what computing the update cost (of L, L^T or Sigma)."""
+
+    def __init__(self, prior, u, d, gram=None, applications=0):
+        self.prior, self.d, self.applications = prior, d, applications
+        self._u, self._gram = u, gram
+
+    @property
+    def u(self) -> np.ndarray:
+        if callable(self._u):
+            self._u = self._u()
+        return self._u
+
+    @property
+    def gram(self) -> np.ndarray:
+        if callable(self._gram):
+            self._gram = self._gram()
+        if self._gram is None:
+            u = self.u
+            g = u.T @ (self.prior.space.mass_free @ u)
+            self._gram = 0.5 * (g + g.T)
+        return self._gram
+
+    @property
+    def rank(self) -> int:
+        return self.d.shape[0]
+
+
+def update_of(src) -> Update:
+    """The :class:`Update` of a prior-plus-update source (computed once, cached on the source)."""
+    if "update" not in src.cache:
+        res = src.update()
+        if not isinstance(res, Update):  # (prior, U, D) of a sketched update
+            prior, u, d = res
+            res = Update(prior, u, d, applications=2 * u.shape[1] + 20)
+        src.cache["update"] = res
+    return src.cache["update"]
+
+
 class _MatheronUpdate:
     """Sigma = Sigma_prior - B K_d^-1 B^T of a Matheron posterior."""
 
     def __init__(self, source, compute="auto"):
         self.source, self.compute = source, compute
+        self.prior = source.prior
 
     def __call__(self):
         src = self.source
-        return as_covariance(src.prior, compute=self.compute), src.w, -np.eye(src.w.shape[1])  # Sigma0 - W W^T
+        w = src.w
+        return Update(as_covariance(src.prior, compute=self.compute), w, -np.eye(w.shape[1]))  # Sigma0 - W W^T
+
+
+class _FactorisedUpdate:
+    """Sigma = Sigma_obs.prior + (L Q) D (L Q)^T of a posterior from :class:`ngsrng.LinearObservations`, read from the
+    factorisation (no sketch): D = (I + R S R^T)^-1 - I for the noise scaling S, and the Gram matrix (L Q)^T M (L Q)
+    computed once per observations object (on its device after a GPU set-up)."""
+
+    def __init__(self, obs, scaling, compute="auto"):
+        self.obs, self.scaling, self.compute = obs, scaling, compute
+        self.prior = obs.prior
+
+    def __call__(self):
+        obs = self.obs
+        return Update(as_covariance(obs.prior, compute=self.compute), obs.lq, obs._update_matrix(self.scaling),
+                      gram=obs._gram)
 
 
 class _DerivedUpdate:
@@ -283,6 +368,7 @@ class _DerivedUpdate:
 
     def __init__(self, g, ranks, compute="auto"):
         self.g, self.ranks, self.compute = g, ranks, compute
+        self.prior = g._prior
 
     def __call__(self):
         g = self.g
@@ -359,7 +445,10 @@ class LocalCovariance:
 
     ``pattern``: sparse S on the pattern of M (or None); ``terms``: (U, D) pairs (D None for the identity);
     ``mc``: (A, B) with the estimate (1/s) sum_j a_j b_j^T (B is A for samples), carrying a standard error.
-    ``method`` and ``applications`` (applications of Sigma, L or L^T) describe how it was computed.
+    ``method`` and ``applications`` (applications of Sigma, L or L^T) describe how it was computed. ``grams``: the
+    terms' Gram matrices U^T M U where known (None otherwise), which make :meth:`trace` cost O(r^2) per term.
+    ``sampler``: False when the entries are those of the specified law rather than of the sampler, which only
+    approximates it (a selected inversion for approximate white noise: "chebyshev" or "lumped").
     """
 
     space: SpaceInfo
@@ -368,14 +457,24 @@ class LocalCovariance:
     mc: tuple | None = None
     method: str = ""
     applications: int = 0
+    grams: list = field(default_factory=list)
+    sampler: bool = True
 
-    def plus(self, terms, method=None, applications=0) -> "LocalCovariance":
+    def plus(self, terms, method=None, applications=0, grams=None) -> "LocalCovariance":
         """The local covariance of Sigma + sum_k U_k D_k U_k^T: ``terms`` are (U, D) pairs, U (nfree x r) and D
         (r x r, or None for the identity), e.g. a posterior update (:meth:`ngsrng.LinearObservations.posterior_update`).
-        ``method`` and ``applications`` record how the terms were computed (applications of Sigma, L or L^T)."""
+        ``method`` and ``applications`` record how the terms were computed (applications of Sigma, L or L^T);
+        ``grams`` optionally their U^T M U (a list like ``terms``, None where unknown)."""
         method = f"{self.method} + {len(terms)} low-rank term(s)" if method is None else method
-        return LocalCovariance(self.space, self.pattern, self.terms + list(terms), self.mc, method,
-                               self.applications + applications)
+        terms = list(terms)
+        grams = list(grams) if grams is not None else [None] * len(terms)
+        if len(grams) != len(terms):
+            raise ValueError("grams must have one entry per term")
+        return LocalCovariance(self.space, self.pattern, self.terms + terms, self.mc, method,
+                               self.applications + applications, self._grams() + grams, self.sampler)
+
+    def _grams(self) -> list:
+        return list(self.grams) + [None] * (len(self.terms) - len(self.grams))
 
     @property
     def exact(self) -> bool:
@@ -413,9 +512,12 @@ class LocalCovariance:
         t = 0.0
         if self.pattern is not None:
             t += float(self.pattern.multiply(m).sum())
-        for u, d in self.terms:
-            mu = m @ u
-            t += float(np.sum(u * mu)) if d is None else float(np.sum((u.T @ mu) * d))
+        for (u, d), g in zip(self.terms, self._grams()):
+            if g is None:
+                mu = m @ u
+                t += float(np.sum(u * mu)) if d is None else float(np.sum((u.T @ mu) * d))
+            else:
+                t += float(np.trace(g)) if d is None else float(np.sum(g * d))
         se = 0.0
         if self.mc is not None:
             a, b = self.mc
@@ -455,10 +557,22 @@ def local_covariance(source, method="auto", *, fes=None, convention=None, rank=1
 
     ``method``:
 
-    - "auto": "exact" when that is cheap (finite rank; prior plus low-rank update, with the prior by "auto"; at most
-      ``AUTO_RATIO`` times the applications of "lowrank"), "lowrank" otherwise;
+    - "auto": exact when that is cheap: finite rank; prior plus low-rank update, with the prior by "auto"; "selinv"
+      for a prior with exact white noise whose factor is at most ``ngsrng.selinv.SELINV_LIMIT`` entries (a fixed
+      count, so the choice is the same on every machine); "exact" at most ``AUTO_RATIO`` times the applications of
+      "lowrank". "lowrank" otherwise;
+    - "selinv": exact, by a sparse factorisation and selected inversion (:mod:`ngsrng.selinv`; no applications of
+      Sigma), for a prior Gaussian with an integer-power PDE precision (Matern; volume, Robin and DG forms), an
+      assembled precision, or a fractional power (the covariance of the rational approximation it samples, relative
+      accuracy 1e-7). It gives the specified law's covariance: with exact white noise (the default) that is the
+      sampler's, to the solvers' tolerance; with approximate noise ("chebyshev", "lumped") the sampler only
+      approximates it (the result's ``sampler`` is False). Prior plus update: the prior's part by "selinv". Finite
+      rank: as "exact". Other covariances (apply-only precisions or covariances, stationary fields) fall back to
+      "exact", with a warning. In 3D its memory grows like n^(4/3) (the method string gives the factor's size);
+      beyond direct factorisations, use "lowrank";
     - "exact": exact. Finite rank: from the factor. Prior plus update: the prior's local covariance (exact, cached on
-      the prior) plus the exact update. Otherwise all columns Sigma e_j: n_free applications of Sigma, batched;
+      the prior) plus the exact update. Otherwise all columns Sigma e_j: n_free applications of Sigma, batched (the
+      sampler's covariance);
     - "lowrank": a randomised basis Q of the dominant range (``rank`` columns, ``power_iterations`` subspace
       iterations), the exact local covariance of the part of Sigma it captures (Sigma - (I-P) Sigma (I-P)^T,
       P = Q Q^T M), and Monte Carlo with ``samples`` (default 32) samples for the residual (I-P) Sigma (I-P)^T only
@@ -477,12 +591,23 @@ def local_covariance(source, method="auto", *, fes=None, convention=None, rank=1
     src = as_covariance(source, fes, convention, compute)
     requested = method
     if method == "auto":
-        cheap = src.lowrank is not None or src.update is not None or auto_exact(
-            exact_applications(src), lowrank_applications(src, rank, 32 if samples is None else samples,
-                                                          power_iterations))
-        method = "exact" if cheap else "lowrank"
-    if method not in ("exact", "lowrank", "mc"):
-        raise ValueError("method must be 'auto', 'exact', 'lowrank' or 'mc'")
+        if src.lowrank is None and src.update is None and selinv_auto(src):
+            method = "selinv"
+        else:
+            cheap = src.lowrank is not None or src.update is not None or auto_exact(
+                exact_applications(src), lowrank_applications(src, rank, 32 if samples is None else samples,
+                                                              power_iterations))
+            method = "exact" if cheap else "lowrank"
+    if method not in ("exact", "lowrank", "mc", "selinv"):
+        raise ValueError("method must be 'auto', 'exact', 'selinv', 'lowrank' or 'mc'")
+    if method == "selinv" and src.update is None:
+        if src.lowrank is not None:  # finite rank: exact from the factor, at no cost
+            method = "exact"
+        elif src.sparse is None:
+            warnings.warn(f"no selected inversion for this covariance ({src.label}: {src.sparse_reason}): "
+                          f"method='exact' instead (all columns, {exact_applications(src)} applications)",
+                          stacklevel=2)
+            method = "exact"
     if samples is None:
         samples = 1000 if method == "mc" else 32
     # a prior plus update: the prior part by the requested method ("auto" stays "auto" for the prior)
@@ -491,7 +616,7 @@ def local_covariance(source, method="auto", *, fes=None, convention=None, rank=1
     if prior_method is not None:
         key = ("update", prior_method, rank, samples, power_iterations, seed)
     else:
-        key = (method,) if method == "exact" else (method, rank, samples, power_iterations, seed)
+        key = (method,) if method in ("exact", "selinv") else (method, rank, samples, power_iterations, seed)
     key += (str(src.device) if src.device is not None else "host",)
     if key in src.cache:
         return src.cache[key]
@@ -501,23 +626,58 @@ def local_covariance(source, method="auto", *, fes=None, convention=None, rank=1
     return lc
 
 
+def selinv_auto(src) -> bool:
+    """Whether "auto" computes the exact local covariance by selected inversion: a prior with a sparse covariance
+    (:attr:`CovarianceSource.sparse`), exact white noise (so that it is the sampler's covariance) and a factor of at
+    most ``SELINV_LIMIT`` entries; for a prior plus update, whether its prior's is. Depends only on the Gaussian's
+    specification and the mesh, never on the machine."""
+    if src.lowrank is not None:
+        return False
+    if src.update is not None:
+        return selinv_auto(as_covariance(src.update.prior))
+    sc = src.sparse
+    return sc is not None and sc.exact_noise and sc.fits()
+
+
+def exact_method(src) -> str:
+    """The method of an exact local covariance: "selinv" where "auto" would take it, else "exact"."""
+    return "selinv" if selinv_auto(src) else "exact"
+
+
 def _local_covariance(src, method, prior_method, rank, samples, power_iterations, seed):
     rng = np.random.default_rng(seed)
     if method == "exact" and src.lowrank is not None:
         lc = LocalCovariance(src.space, terms=[(src.lowrank, None)], method=f"exact ({src.label})")
     elif prior_method is not None:
-        prior, u, d = src.update()
-        base = local_covariance(prior, prior_method, rank=rank, samples=samples, power_iterations=power_iterations,
+        upd = update_of(src)
+        base = local_covariance(upd.prior, prior_method, rank=rank, samples=samples, power_iterations=power_iterations,
                                 seed=seed)
-        lc = base.plus([(u, d)], f"prior ({base.method}) + exact rank-{u.shape[1]} update",
-                       2 * u.shape[1] + 20)
+        lc = base.plus([(upd.u, upd.d)], f"prior ({base.method}) + exact rank-{upd.rank} update", upd.applications,
+                       grams=[upd.gram])
     elif method == "exact":
         lc = _columns(src)
+    elif method == "selinv":
+        lc = _selinv(src)
     elif method == "lowrank":
         lc = _lowrank(src, rank, samples, power_iterations, rng)
     else:
         lc = _monte_carlo(src, samples, rng)
     return lc
+
+
+def _selinv(src) -> LocalCovariance:
+    """The local covariance of a prior by selected inversion (:mod:`ngsrng.selinv`), on the source's device."""
+    from .selinv import local_entries
+
+    sc = src.sparse
+    pattern = sp.csr_matrix(src.space.mass_free, copy=True)
+    pattern.sort_indices()
+    pattern.data = local_entries(sc, src.device)
+    sym = sc.symbolic
+    what = "" if sc.exact_noise else "; the specified law's, which the approximate white noise only approximates"
+    return LocalCovariance(src.space, pattern=pattern, applications=0, sampler=sc.exact_noise,
+                           method=f"exact (selected inversion: {sc.label}; {len(sc.chains)} chain(s), factor "
+                                  f"{sc.factor_entries():.2e} entries, {sym.nodes} fronts{what})")
 
 
 @dataclass
@@ -552,8 +712,8 @@ def variance_at_points(source, e, *, fes=None, convention=None, compute="auto") 
         return src.cache[key]
     m, n = e.shape
     known = _cached_exact(src)
-    if known is None and (src.lowrank is not None or m >= n):
-        known = local_covariance(src, "exact")
+    if known is None and (src.lowrank is not None or m >= n or _selinv_cheaper(src, m)):
+        known = local_covariance(src, exact_method(src))
     if known is not None:
         out = PointVariances(known.values(e), known.method, 0)
     else:
@@ -574,11 +734,23 @@ def _digest(e: sp.csr_matrix) -> str:
 
 
 def _cached_exact(src):
-    """An exact local covariance of ``src`` that is already computed (any device), or None."""
-    for key, lc in src.cache.items():
-        if isinstance(lc, LocalCovariance) and lc.exact and (key[0] == "exact" or key[:2] == ("update", "exact")):
+    """An exact local covariance of ``src`` (of its sampler) that is already computed (any device, any exact method),
+    or None."""
+    for lc in src.cache.values():
+        if isinstance(lc, LocalCovariance) and lc.exact and lc.sampler:
             return lc
     return None
+
+
+def _selinv_cheaper(src, m) -> bool:
+    """Whether the selected inversion (all of the local covariance) costs fewer flops than the variances at m points
+    by one application of L^T each (estimated from the same symbolic factorisation: one solve with K's factor per
+    chain stage pair). Either way the variances are exact; only the cost differs."""
+    if src.update is not None or not selinv_auto(src):
+        return False
+    sc = src.sparse
+    solves = sum((c.p + 1) // 2 for c in sc.chains)
+    return sc.flops() <= m * 4.0 * sc.symbolic.entries * solves
 
 
 def _columns_at(src, e) -> np.ndarray:
@@ -823,8 +995,10 @@ def covariance_trace(source, method="auto", *, fes=None, convention=None, probes
 
     ``method``:
 
-    - "auto": "exact" when cheap (as in :func:`local_covariance`), "xnystrace" otherwise;
-    - "exact": from the exact local covariance;
+    - "auto": exact when cheap (as in :func:`local_covariance`: "selinv" or "exact"), "xnystrace" otherwise;
+    - "exact": from the exact local covariance (all columns, as in :func:`local_covariance`);
+    - "selinv": from the local covariance by selected inversion (:func:`local_covariance`; exact, without
+      applications of Sigma, for priors with sparse precisions);
     - "variance": int k(x, x) dx from :func:`local_covariance` with method ``variance_method`` and ``local_options``
       (e.g. rank, samples);
     - "hutchinson": mean of z^T Sigma z over ``probes`` white-noise probes z ~ N(0, M), or of ||f||^2 over samples
@@ -836,6 +1010,12 @@ def covariance_trace(source, method="auto", *, fes=None, convention=None, probes
 
     The randomised estimators work on the Euclidean PSD operator A = L^T M L (when a factor Sigma = L L^T is known)
     or A = H^T Sigma H (white-noise factor M = H H^T), both with tr(A) = tr(Sigma M).
+
+    A prior plus a low-rank update U D U^T (posteriors, downdates; not with ``weight`` or "variance") has the trace
+    tr(prior) + tr(D U^T M U): the update's part exact, the prior's by ``method``, computed once and cached on the
+    prior (another method computes it again, except that an exact prior trace, once known, is kept for every method).
+    Posteriors of :class:`ngsrng.LinearObservations` read U and D from its factorisation, so each further noise
+    scaling costs O(rank^2).
     """
     _check_method_arg(method)
     src = as_covariance(source, fes, convention)
@@ -847,18 +1027,57 @@ def covariance_trace(source, method="auto", *, fes=None, convention=None, probes
         if not src.has_factor:
             raise ValueError("a weighted trace needs a source with a factor Sigma = L L^T (a Gaussian, a low-rank "
                              "model or a posterior), not an apply-only covariance")
+    elif src.update is not None and src.lowrank is None and method in TRACE_METHODS:
+        return _update_trace(src, method, probes, seed, local_options)
     if method == "auto":  # exact when the local covariance would be (it costs the same: the trace integrates it)
-        cheap = src.lowrank is not None or src.update is not None or auto_exact(
-            exact_applications(src), lowrank_applications(src, rank=100, samples=32, power_iterations=2))
-        method = "exact" if cheap else "xnystrace"
-    if method in ("exact", "variance"):
-        lc = local_covariance(src, "exact" if method == "exact" else variance_method, seed=seed, **local_options)
+        if src.lowrank is not None:
+            method = "exact"
+        elif src.update is None and selinv_auto(src):
+            method = "selinv"
+        else:
+            cheap = src.update is not None or auto_exact(
+                exact_applications(src), lowrank_applications(src, rank=100, samples=32, power_iterations=2))
+            method = "exact" if cheap else "xnystrace"
+    if method in ("exact", "selinv", "variance"):
+        lc = local_covariance(src, variance_method if method == "variance" else method, seed=seed, **local_options)
         value, se = lc.trace()
         return TraceEstimate(value, se, f"{method}: {lc.method}", lc.applications)
-    if method not in ("hutchinson", "hutch++", "xnystrace"):
-        raise ValueError("method must be 'auto', 'exact', 'variance', 'hutchinson', 'hutch++' or 'xnystrace'")
+    if method not in TRACE_METHODS:
+        raise ValueError("method must be 'auto', 'exact', 'selinv', 'variance', 'hutchinson', 'hutch++' or "
+                         "'xnystrace'")
     with numpy_blas_threads(src.blas):
         return _randomized_trace(src, method, probes, seed, weight)
+
+
+TRACE_METHODS = ("auto", "exact", "selinv", "hutchinson", "hutch++", "xnystrace")
+
+
+def _update_trace(src, method, probes, seed, local_options) -> TraceEstimate:
+    """tr(prior) + tr(D U^T M U) for a prior-plus-update source."""
+    upd = update_of(src)
+    prior = _prior_trace(upd.prior, method, probes, seed, local_options)
+    value = prior.value + float(np.sum(upd.gram * upd.d))
+    return TraceEstimate(value, prior.stderr, f"prior ({prior.method}) + exact rank-{upd.rank} update",
+                         prior.applications + upd.applications)
+
+
+def _prior_trace(prior, method, probes, seed, local_options) -> TraceEstimate:
+    """The trace of a posterior's prior by ``method``, cached on the prior; an exact one (cached, or the trace of a
+    cached exact local covariance) is returned for every method."""
+    if ("prior trace", "exact") in prior.cache:
+        return prior.cache[("prior trace", "exact")]
+    known = _cached_exact(prior)
+    if known is not None:
+        out = TraceEstimate(known.trace()[0], 0.0, f"exact: {known.method}", known.applications)
+        prior.cache[("prior trace", "exact")] = out
+        return out
+    key = ("prior trace", method, probes, seed, tuple(sorted(local_options.items())))
+    if key not in prior.cache:
+        out = covariance_trace(prior, method, probes=probes, seed=seed, **local_options)
+        exact = out.stderr == 0.0 and out.method.split(":")[0] in ("exact", "selinv")
+        prior.cache[("prior trace", "exact") if exact else key] = out
+        return out
+    return prior.cache[key]
 
 
 def _randomized_trace(src, method, probes, seed, weight=None):
